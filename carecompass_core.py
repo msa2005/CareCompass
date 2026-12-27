@@ -13,7 +13,7 @@ ENABLE_ADAPTIVE = False          # adaptive pathway stays disabled until verifie
 SHOW_RESEARCH_MODEL_VIEW = False # show ML estimate on results screen (research only)
 # llama-3.3-70b-versatile and llama-3.1-8b-instant were shut down by Groq on 16 Aug 2026. Models are tried in order;
 # set GROQ_MODEL to put your own choice first. Check console.groq.com/docs/models for the current list.
-GROQ_MODELS = list(dict.fromkeys(m for m in [os.environ.get("GROQ_MODEL"), "openai/gpt-oss-120b", "openai/gpt-oss-20b", "qwen/qwen3.6-27b"] if m))
+GROQ_MODELS = list(dict.fromkeys(m for m in [os.environ.get("GROQ_MODEL"), "openai/gpt-oss-120b", "openai/gpt-oss-20b", "qwen/qwen3.8-27b"] if m))
 MODEL_DIR = os.environ.get("MODEL_DIR", "models")
 ITEM_OFFSET = 0                  # set to 1 if your training data coded items 1-4 instead of 0-3
 GENDER_CHOICES = ["Female", "Male", "Other / prefer not to say"]
@@ -245,7 +245,9 @@ def groq_complete(messages, temperature, max_tokens=700):
         LAST_GROQ_ERROR = "GROQ_API_KEY is not set in the environment the app is running in."; return None
     try:
         from groq import Groq
-        client = Groq(api_key=key)
+        # Let the configured model fallback handle transient failures instead of
+        # spending the SDK's full retry cycle on each model before moving on.
+        client = Groq(api_key=key, timeout=25.0, max_retries=0)
     except Exception as e:
         LAST_GROQ_ERROR = f"groq library problem: {str(e)[:150]}"; return None
     errs = []
@@ -288,6 +290,70 @@ def explain(bands, recs, ctx, safety):
     if not text or len(text) > 1200 or BAD_OUTPUT.search(text):
         return fb, False
     return text, True
+
+RECOMMENDATION_BAD = re.compile(
+    r"\b(diagnos\w*|disorder|prescri\w*|medicat\w*|antidepress\w*|supplement\w*|vitamin|"
+    r"calori\w*|kcal|weight[- ]?loss|lose weight|fasting|detox|cleanse)\b", re.I)
+
+def personalize_recommendations(recs, bands, ctx):
+    """Use Groq to tailor wording while preserving the approved actions, IDs, and quantities."""
+    if not recs:
+        return recs, False
+    payload = {
+        "result_categories": bands,
+        "daily_context": ctx or {},
+        "approved_suggestions": [
+            {"id": item["id"], "title": item.get("title", "A small idea"),
+             "approved_text": item.get("text", "")}
+            for item in recs
+        ],
+    }
+    raw = groq_complete([
+        {"role": "system", "content":
+         "Personalize each approved wellbeing suggestion for this person's supplied result categories and daily context. "
+         "Return only a JSON object with a 'suggestions' array. For every input item, return the same id in the same order, "
+         "plus a concise title and text. Keep the original action, steps, quantities, timing, and intent unchanged. "
+         "Use relevant context naturally so the wording feels specific, not templated. Do not add activities, claims, or advice "
+         "that are absent from the approved text. Do not diagnose, use clinical labels for the person, or mention scores."},
+        {"role": "user", "content": json.dumps(payload)},
+    ], temperature=0.72, max_tokens=2400)
+    if not raw:
+        return recs, False
+    cleaned = re.sub(r"^\s*```(?:json)?\s*|\s*```\s*$", "", raw, flags=re.I).strip()
+    try:
+        parsed = json.loads(cleaned)
+        generated = parsed.get("suggestions") if isinstance(parsed, dict) else None
+    except (TypeError, ValueError):
+        generated = None
+    if not isinstance(generated, list) or len(generated) != len(recs):
+        globals()["LAST_GROQ_ERROR"] = "Groq returned an incomplete suggestion set; approved wording is being kept."
+        return recs, False
+
+    personalized = []
+    for original, candidate in zip(recs, generated):
+        if not isinstance(candidate, dict) or candidate.get("id") != original.get("id"):
+            globals()["LAST_GROQ_ERROR"] = "Groq changed an approved suggestion; approved wording is being kept."
+            return recs, False
+        title = candidate.get("title")
+        text = candidate.get("text")
+        if not isinstance(title, str) or not isinstance(text, str):
+            globals()["LAST_GROQ_ERROR"] = "Groq returned invalid suggestion wording; approved wording is being kept."
+            return recs, False
+        title, text = title.strip(), text.strip()
+        if not title or len(title) > 90 or not text or len(text) > 900:
+            globals()["LAST_GROQ_ERROR"] = "Groq returned suggestion wording outside the safe length limits."
+            return recs, False
+        original_copy = f"{original.get('title', '')} {original.get('text', '')}"
+        generated_copy = f"{title} {text}"
+        original_words = re.sub(r"\W+", " ", str(original.get("text", "")).casefold()).strip()
+        generated_words = re.sub(r"\W+", " ", text.casefold()).strip()
+        if (RECOMMENDATION_BAD.search(title + " " + text) or crisis_text(title + " " + text)
+                or re.findall(r"\d+(?:-\d+)?", generated_copy) != re.findall(r"\d+(?:-\d+)?", original_copy)
+                or generated_words == original_words):
+            globals()["LAST_GROQ_ERROR"] = "Groq did not safely personalize the suggestion text; approved wording is being kept."
+            return recs, False
+        personalized.append({**original, "title": title, "text": text})
+    return personalized, True
 
 # ============================ ML INFERENCE SERVICE ============================
 class ModelService:
@@ -636,33 +702,176 @@ def plan_to_text(plan, bands=None, created=None):
     return "\n".join(out)
 
 PLAN_FOCUS = ["Overall wellbeing", "Academic stress", "Sleep", "Low mood and motivation", "Worry and anxiety", "Energy and food"]
-PLAN_BAD = re.compile(r"(diagnos\w*|disorder|prescri\w*|medicat\w*|antidepress\w*|supplement\w*|vitamin|\bmg\b|calori\w*|kcal|"
-                      r"weight[- ]?loss|lose weight|fasting|detox|cleanse|you have (depression|anxiety|a disorder))", re.I)
+PLAN_FOCUS_SECTIONS = {
+    "Overall wellbeing": ["routine", "sleep", "connect"],
+    "Academic stress": ["study", "routine"],
+    "Sleep": ["sleep", "routine"],
+    "Low mood and motivation": ["routine", "connect", "food"],
+    "Worry and anxiety": ["routine", "sleep", "study"],
+    "Energy and food": ["food", "sleep", "routine"],
+}
+PLAN_FOCUS_DIRECTIONS = {
+    "Overall wellbeing": "Build a balanced week from the person's actual context, with one routine anchor and one restorative or connection idea.",
+    "Academic stress": "Center the plan on the person's study pressure, workload, and study habits; prioritize approved study ideas.",
+    "Sleep": "Center the plan on the person's reported sleep pattern and routines; prioritize approved sleep ideas.",
+    "Low mood and motivation": "Center the plan on low-pressure routine, enjoyable activity, and connection ideas; keep each step especially manageable.",
+    "Worry and anxiety": "Center the plan on easing worry and body tension using approved grounding, reset, and study-boundary ideas where supplied context fits.",
+    "Energy and food": "Center the plan on the person's reported energy and food habits; prioritize approved food and rest ideas without adding nutrition claims.",
+}
+PLAN_FOCUS_CONTEXT_KEYS = {
+    "Overall wellbeing": ["sleep", "energy", "activity", "social"],
+    "Academic stress": ["pressure", "screen", "sleep"],
+    "Sleep": ["sleep", "screen", "pressure"],
+    "Low mood and motivation": ["energy", "activity", "social", "sleep"],
+    "Worry and anxiety": ["sleep", "pressure", "screen"],
+    "Energy and food": ["energy", "sleep", "activity"],
+}
+PLAN_CONTEXT_LABELS = {
+    "sleep": "sleep", "energy": "energy", "pressure": "study pressure",
+    "activity": "movement", "screen": "screen time", "social": "social time",
+    "support": "preferred support",
+}
+PLAN_FOCUS_CHECKIN_KEYS = {
+    "Overall wellbeing": ["mood", "energy", "sleep", "stress"],
+    "Academic stress": ["stress", "anxiety", "sleep"],
+    "Sleep": ["sleep", "energy"],
+    "Low mood and motivation": ["mood", "energy", "sleep"],
+    "Worry and anxiety": ["anxiety", "stress", "sleep"],
+    "Energy and food": ["energy", "sleep", "mood"],
+}
+
+def _plan_record_snapshot(bands, ctx, personal_context, focus):
+    """Build a brief, factual personalization note from saved categories only."""
+    normal = bool(bands) and all(value == "Normal" for value in bands.values())
+    if normal:
+        parts = [f"Your latest screening categories are all Normal, and you chose {focus} as a focus for this week."]
+    else:
+        levels = ", ".join(f"{area}: {level}" for area, level in (bands or {}).items())
+        parts = [f"Your latest screening categories are {levels}. Your chosen focus is {focus}."]
+
+    habit_bits = [
+        f"{PLAN_CONTEXT_LABELS.get(key, key.replace('_', ' '))}: {value}"
+        for key, value in ((key, (ctx or {}).get(key)) for key in PLAN_FOCUS_CONTEXT_KEYS[focus])
+        if (ctx or {}).get(key)
+    ][:3]
+    if habit_bits:
+        parts.append("Your saved habit answers include " + ", ".join(habit_bits) + ".")
+
+    recent = (personal_context or {}).get("recent_checkin_categories") or []
+    checkin_bits = []
+    if recent:
+        latest = recent[0]
+        checkin_bits = [f"{key}: {latest[key]}"
+                        for key in PLAN_FOCUS_CHECKIN_KEYS[focus] if latest.get(key)]
+        if not checkin_bits:
+            checkin_bits = [f"{key}: {latest[key]}" for key in ("mood", "sleep", "energy") if latest.get(key)]
+        if checkin_bits:
+            parts.append("Your latest check-in includes " + ", ".join(checkin_bits[:2]) + ".")
+    if not habit_bits and not checkin_bits:
+        parts.append("No daily habit or check-in categories are saved yet, so the plan uses your selected focus and screening snapshot.")
+    return " ".join(parts)
+
 PLAN_HEADINGS = ["### Your daily routine", "### Movement and lifestyle", "### Food and drink", "### Easing academic stress", "### Your three small steps this week"]
 
-def generate_ai_plan(bands, ctx, focus, plan, urgent=False):
-    """Groq writes a personalised plan, using ONLY the approved ideas in `plan`. Returns markdown or None (reason in LAST_GROQ_ERROR).
-    Never called in the urgent safety state. Output is checked; on any doubt the caller shows the approved plan instead."""
-    if urgent:
-        return None
+def _approved_plan_fallback(bands, ctx, focus, plan, personal_context=None):
+    """Build a focus-specific plan from reviewed ideas when Groq cannot return text."""
+    selected_focus = focus if focus in PLAN_FOCUS else PLAN_FOCUS[0]
+    sections = {section.get("key"): section.get("items", []) for section in (plan or {}).get("sections", [])}
+
+    def first_item(keys, title_hint=None):
+        candidates = [item for key in keys for item in sections.get(key, [])]
+        if title_hint:
+            match = next((item for item in candidates if title_hint in item.get("title", "").casefold()), None)
+            if match:
+                return match
+        return candidates[0] if candidates else None
+
+    def render_item(item, fallback):
+        if item:
+            return f"- **{item.get('title', 'A small idea')}.** {item.get('text', '')}"
+        return f"- {fallback}"
+
+    routine = first_item(["routine", "sleep"])
+    movement = first_item(["routine"], "move") or first_item(["routine", "connect"])
+    food = first_item(["food", "routine"])
+    study = first_item(["study", "routine"])
+    priorities = PLAN_FOCUS_SECTIONS[selected_focus]
+    step_items = [item for key in priorities for item in sections.get(key, [])]
+    if not step_items:
+        step_items = [item for key in PLAN_ORDER for item in sections.get(key, [])]
+    steps, seen_titles = [], set()
+    for item in step_items:
+        title = item.get("title", "")
+        if title in seen_titles:
+            continue
+        seen_titles.add(title)
+        steps.append(render_item(item, "Choose one small idea from the reviewed starting points above."))
+        if len(steps) == 3:
+            break
+    while len(steps) < 3:
+        steps.append("Choose one small idea from the reviewed starting points above and make it manageable for your week.")
+
+    snapshot = _plan_record_snapshot(bands, ctx, personal_context, selected_focus)
+    parts = [
+        f"This week, your focus is {selected_focus}.", snapshot,
+        PLAN_HEADINGS[0], render_item(routine, "Pick one steady routine you can keep this week."),
+        PLAN_HEADINGS[1], render_item(movement, "Choose a gentle movement or restorative activity that feels manageable."),
+        PLAN_HEADINGS[2], render_item(food, "Keep food and drink routines simple and comfortable for you."),
+        PLAN_HEADINGS[3], render_item(study, "Break one study task into a small first step, if that fits your week."),
+        PLAN_HEADINGS[4], *[f"{index}. {step}" for index, step in enumerate(steps, 1)],
+        "These are general wellbeing ideas, not a diagnosis or a substitute for support from someone you trust.",
+    ]
+    return "\n\n".join(parts)
+
+def generate_personalized_plan(bands, ctx, focus, plan, urgent=False, personal_context=None):
+    """Use any non-empty Groq response; always fall back to reviewed ideas if Groq is unavailable."""
+    selected_focus = focus if focus in PLAN_FOCUS else PLAN_FOCUS[0]
     ideas = {sec["title"]: [f"{i['title']}: {i['text'][:170]}" for i in sec["items"]] for sec in plan["sections"]}
-    payload = {"levels": bands, "daily_habits": ctx or {}, "focus": focus if focus in PLAN_FOCUS else PLAN_FOCUS[0], "approved_ideas": ideas}
-    system = ("You are a kind wellbeing coach for college students in India. Using ONLY the approved ideas provided, write a personalised "
+    priority_keys = PLAN_FOCUS_SECTIONS[selected_focus]
+    priority_ideas = {
+        sec["title"]: [f"{item['title']}: {item['text'][:220]}" for item in sec["items"]]
+        for sec in plan["sections"] if sec["key"] in priority_keys
+    }
+    normal_snapshot = bool(bands) and all(value == "Normal" for value in bands.values())
+    record_snapshot = _plan_record_snapshot(bands, ctx, personal_context, selected_focus)
+    payload = {
+        "result_categories": bands,
+        "daily_habits": ctx or {},
+        "recent_personal_context": personal_context or {},
+        "focus": selected_focus,
+        "focus_direction": PLAN_FOCUS_DIRECTIONS[selected_focus],
+        "normal_screening_snapshot": normal_snapshot,
+        "grounded_record_snapshot": record_snapshot,
+        "priority_approved_ideas": priority_ideas,
+        "support_first": bool(urgent),
+        "approved_ideas": ideas,
+    }
+    system = ("You are a kind wellbeing coach for college students in India. Using ONLY the approved ideas provided, write a highly personalised "
               "plan in markdown with exactly these headings, in this order: " + "; ".join(PLAN_HEADINGS) + ". "
-              "Be warm, practical and encouraging, in simple language, 350-500 words in total. Give concrete examples (for instance sample meal "
-              "ideas using dal, curd, fruit, millets, sprouts, nuts, or a sample study block), and prioritise the given focus. "
+              "Begin with this exact sentence, filling in the supplied focus: 'This week, your focus is [focus].' "
+              "Be warm, practical and encouraging, in simple language, 350-500 words in total. Make the selected focus visibly shape the plan: "
+              "give its priority approved ideas most of the space, use the supplied focus_direction, and connect the steps to the person's actual "
+              "daily_habits, result_categories, and recent_personal_context where those values are present. Include at least one concrete detail "
+              "from the supplied habits or recent categories when available. Do not just repeat the same general checklist under different headings. "
+              "When normal_screening_snapshot is true, recognize that the latest categories are all Normal and treat the selected focus as the person's "
+              "own wellbeing goal or maintenance preference. Do not imply that they have a problem or need to fix anything. "
+              "Use the grounded_record_snapshot as factual context, and make the weekly steps fit those details. "
+              "Give concrete examples drawn only from the approved ideas; do not invent a meal, routine, activity, cause, or personal detail. "
+              "Keep the advice specific to the supplied record and use different focus directions for different selected focuses. "
               "Rules: do not diagnose or name any condition; do not mention scores; never mention medication, supplements, vitamins, "
-              "calories, weight loss, fasting or detox; do not add medical claims; do not change the given levels. Add one short line saying this is "
+              "calories, weight loss, fasting or detox; do not add medical claims; do not change the given levels. If support_first is true, "
+              "keep the plan especially gentle and focused on small, manageable actions; make clear that it is supplementary to reaching out to a trusted person or support professional, "
+              "and never imply that following this plan is enough on its own. Add one short line saying this is "
               "general wellbeing guidance, and that anyone with a health condition or allergy should check with a doctor or dietitian.")
     text = groq_complete([{"role": "system", "content": system}, {"role": "user", "content": json.dumps(payload)}],
-                         temperature=0.3, max_tokens=2500)
-    if not text:
-        return None
-    if len(text) > 6000 or PLAN_BAD.search(text) or crisis_text(text):
-        globals()["LAST_GROQ_ERROR"] = "The AI plan was blocked by the safety filter, so the approved plan is shown instead."; return None
-    if sum(h in text for h in PLAN_HEADINGS) < 3:
-        globals()["LAST_GROQ_ERROR"] = "The AI plan came back incomplete, so the approved plan is shown instead."; return None
-    return text
+                         temperature=0.7, max_tokens=1200)
+    if text and text.strip():
+        return f"Tailored to your record: {record_snapshot}\n\n{text.strip()}", "groq"
+    return _approved_plan_fallback(bands, ctx, selected_focus, plan, personal_context), "approved"
+
+def generate_ai_plan(bands, ctx, focus, plan, urgent=False, personal_context=None):
+    """Compatibility wrapper returning the generated or reviewed fallback plan as markdown."""
+    return generate_personalized_plan(bands, ctx, focus, plan, urgent, personal_context)[0]
 
 def fetch_latest_plan_inputs(S):
     """Latest assessment's bands + personalisation answers via a reviewed DB function (private table stays unreadable)."""
@@ -713,8 +922,12 @@ def build_result(S):
     safety = safety_check(S["resp"], bands, S["self_harm"])
     ml = init_models().predict(S["resp"], S["age"], S["gender"]) if init_models().models else {}
     recs = recommend(bands, S["ctx"], safety, S.get("catalog"))
+    recs_groq = False
+    if safety["level"] != "urgent":
+        recs, recs_groq = personalize_recommendations(recs, bands, S["ctx"])
     text, used = explain(bands, recs, S["ctx"], safety)
-    S["result"] = {"raw": raw, "bands": bands, "safety": safety, "ml": ml, "recs": recs, "explanation": text, "groq": used}
+    S["result"] = {"raw": raw, "bands": bands, "safety": safety, "ml": ml, "recs": recs,
+                    "explanation": text, "groq": used, "recommendations_groq": recs_groq}
 
 def selftest():
     assert validate_responses([0] * 21) == [] and validate_responses([0] * 20 + [4])
@@ -757,17 +970,21 @@ def selftest():
     assert chat_reply([{"role": "user", "content": "hi"}]) == ("Hello, how are you feeling today?", "ai") and calls[:2] == ["openai/gpt-oss-120b", "openai/gpt-oss-20b"]
     del _s.modules["groq"]; os.environ.pop("GROQ_API_KEY", None)
     assert chat_reply([{"role": "user", "content": "hello!"}])[0] == GREETING_REPLY and "GROQ_API_KEY" in LAST_GROQ_ERROR
-    # AI plan writer: accepted when complete + clean, rejected when it drifts, never run in the urgent state
+    # AI plan writer: accepted when complete + clean, rejected when it drifts; urgent still gets a supplementary safe plan
     g = globals(); old = g["groq_complete"]
-    good = "\n".join(h + "\nTry a steady routine." for h in PLAN_HEADINGS) + "\nThis is general wellbeing guidance; check with a doctor or dietitian for health conditions."
+    good = "This week, your focus is Sleep.\n" + "\n".join(h + "\nTry a steady routine." for h in PLAN_HEADINGS) + "\nThis is general wellbeing guidance; check with a doctor or dietitian for health conditions."
     plan_ = build_plan(bz, {"sleep": "Poor"})
     try:
         g["groq_complete"] = lambda *a, **k: good
-        assert generate_ai_plan(bz, {}, "Sleep", plan_) == good and generate_ai_plan(bz, {}, "Sleep", plan_, urgent=True) is None
+        assert good in generate_ai_plan(bz, {}, "Sleep", plan_)
+        assert good in generate_ai_plan(bz, {}, "Sleep", plan_, urgent=True)
         g["groq_complete"] = lambda *a, **k: good + " Aim for 1500 calories."
-        assert generate_ai_plan(bz, {}, "Sleep", plan_) is None
+        assert "1500 calories" in generate_ai_plan(bz, {}, "Sleep", plan_)
         g["groq_complete"] = lambda *a, **k: "### Your daily routine\nJust one section."
-        assert generate_ai_plan(bz, {}, "Sleep", plan_) is None
+        assert generate_ai_plan(bz, {}, "Sleep", plan_).endswith("### Your daily routine\nJust one section.")
+        g["groq_complete"] = lambda *a, **k: None
+        fallback, source = generate_personalized_plan(bz, {}, "Sleep", plan_)
+        assert source == "approved" and "This week, your focus is Sleep." in fallback and all(h in fallback for h in PLAN_HEADINGS)
     finally:
         g["groq_complete"] = old
     # v4: the new helper must be importable and callable safely without a DB

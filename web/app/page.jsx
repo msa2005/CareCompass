@@ -2,7 +2,8 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
-const API = process.env.NEXT_PUBLIC_CARECOMPASS_API_URL || "http://localhost:8000";
+// Browser requests stay same-origin; Next rewrites /api/* to the local FastAPI service.
+const API = "";
 const MOOD_WORDS = ["Very low", "Low", "Okay", "Good", "Very good"];
 const BAND_ORDER = ["Normal", "Mild", "Moderate", "Severe", "Extremely Severe"];
 const SUPPORT_LABELS = {
@@ -86,6 +87,7 @@ function App() {
   const [plan, setPlan] = useState(null);
   const [planFocus, setPlanFocus] = useState("Overall wellbeing");
   const [aiPlan, setAiPlan] = useState("");
+  const [planError, setPlanError] = useState("");
   const [chatOkay, setChatOkay] = useState(false);
   const [chat, setChat] = useState([]);
   const [chatInput, setChatInput] = useState("");
@@ -107,7 +109,7 @@ function App() {
     try {
       response = await fetch(`${API}${path}`, { ...options, headers });
     } catch {
-      throw new Error(`Cannot reach the CareCompass API at ${API}. Start the API service and try again.`);
+      throw new Error("Cannot reach the CareCompass API. Check that the local API service is running, then retry.");
     }
     if (response.status === 401 && allowRefresh && current?.refresh_token && path !== "/api/auth/refresh") {
       const refreshed = await fetch(`${API}/api/auth/refresh`, {
@@ -269,7 +271,13 @@ function App() {
       try { setHistory(await request("/api/history")); } catch (err) { setError(err.message); }
     }
     if (destination === "plan") {
-      try { setPlan(await request("/api/plan")); setAiPlan(""); } catch (err) { setError(err.message); }
+      try {
+        const nextPlan = await request("/api/plan");
+        setPlan(nextPlan);
+        setAiPlan("");
+        setPlanError("");
+        if (nextPlan) await generatePlan();
+      } catch (err) { setError(err.message); }
     }
   };
 
@@ -498,7 +506,8 @@ function App() {
     <div className="page-heading"><span className="section-label">Your latest reflection</span><h1>Your results, held gently.</h1><p className="lead">Based on your answers for the past week. This screening result is not a diagnosis.</p></div>
     {result.safety?.text && <div className={`support-alert ${result.safety.level === "urgent" ? "urgent" : "elevated"}`}><Status level={result.safety.level}/><p>{result.safety.text.replaceAll("**", "").replaceAll("###", "")}</p><p>{config?.support_lines?.replaceAll("**", "")}</p></div>}
     <section className="result-paper"><div className="result-paper-head"><div><span className="section-label">Screening categories</span><h2>How the past week showed up</h2></div><Status level={result.safety?.level}/></div><div className="result-bands">{Object.entries(result.bands || {}).map(([area, band]) => <div className="result-band-row" key={area}><span>{area}</span><Band value={band}/></div>)}</div><p className="result-explanation">{result.explanation}</p><div className="non-diagnostic-note"><Icon name="note" size={17}/><span>These categories are a screening reflection, not a diagnosis or a prediction of what comes next.</span></div></section>
-    <div className="section-title-row"><div><span className="section-label">Small next steps</span><h2>Suggestions for you</h2></div></div>
+    <div className="section-title-row"><div><span className="section-label">{result.safety?.level === "urgent" ? "Reviewed support ideas" : result.recommendations_groq_used ? "Personalized with Groq" : "Approved suggestions"}</span><h2>Suggestions for you</h2></div></div>
+    {result.safety?.level !== "urgent" && !result.recommendations_groq_used && <div className="notice notice-info">Groq could not personalize the suggestions this time, so these approved ideas are shown as a safe starting point.</div>}
     <div className="recommendation-list">{(result.recommendations || []).slice(0, 3).map((item, index) => <article key={item.id || index} className="recommendation"><div className="recommendation-no">{String(index + 1).padStart(2, "0")}</div><div><h3>{item.title || "A small idea to consider"}</h3><p>{item.text}</p></div></article>)}</div>
     <div className="button-row result-actions"><button className="button button-primary" onClick={() => openPage("plan")}>Get my wellbeing plan<Icon name="arrow" size={17}/></button><button className="button button-outline" onClick={() => openPage("history")}>View history</button><button className="button button-outline" onClick={() => setRoute("home")}>Back to home</button></div>
   </>;
@@ -534,27 +543,30 @@ function App() {
 
   const renderPlan = () => <>
     <div className="page-heading"><span className="section-label">A plan that can flex</span><h1>Small ideas for a steadier week.</h1><p className="lead">General wellbeing guidance based on your most recent assessment. Try one or two ideas; you do not need to do everything.</p></div>
-    {error && <div className="notice notice-error">{error}</div>}
+    {error && <div className="notice notice-error plan-connection-error" role="alert"><span>{error}</span><button className="text-button" disabled={busy} onClick={() => openPage("plan")}>{busy ? "Connecting…" : "Retry connection"}</button></div>}
     {!plan ? <div className="empty-paper"><Icon name="note" size={23}/><h2>Your plan will appear here.</h2><p>Complete an assessment first, then come back for a set of general ideas shaped around your answers.</p><button className="button button-outline" onClick={startAssessment}>Start an assessment<Icon name="arrow" size={17}/></button></div> : <>
       <section className="plan-intro"><div><span className="section-label">Based on {formatDate(plan.created_at)}</span><h2>{plan.plan.focus}</h2><p>{plan.plan.note}</p></div><div className="plan-result-levels">{Object.entries(plan.bands || {}).map(([key, value]) => <div key={key}><span>{key}</span><Band value={value}/></div>)}</div></section>
       {plan.urgent && <div className="support-alert urgent"><strong>Support deserves to come first.</strong><p>Please consider reaching out to someone today. You do not have to carry this alone.</p><p>{config?.support_lines?.replaceAll("**", "")}</p></div>}
+      <div className="section-title-row plan-approved-title"><div><span className="section-label">Reviewed starting points</span><h2>Approved ideas to explore</h2></div></div>
       <div className="plan-sections">{plan.plan.sections?.map((section) => <details className="plan-section" key={section.key} open={section.start_here}><summary><span>{section.title}</span><span>{section.start_here ? "A place to begin" : "Explore"}</span></summary><div className="plan-items">{section.items.map((item) => <article key={item.title}><h3>{item.title}</h3><p>{item.text}</p></article>)}</div></details>)}</div>
-      {plan.urgent ? <section className="personal-plan plan-ai-paused"><span className="section-label">AI personalization paused</span><h2>Your approved plan is ready.</h2><p>The plan above is already shaped by your latest assessment. Because your results call for support to come first, the AI-written version stays paused and the approved guidance remains unchanged.</p><p className="small-note">Please start with the support options above and consider reaching out to someone you trust today.</p></section> : <section className="personal-plan"><div className="section-title-row"><div><span className="section-label">A little more personal</span><h2>What would you like support with?</h2></div></div><div className="focus-row"><select value={planFocus} onChange={(e) => setPlanFocus(e.target.value)}>{(config?.plan_focus || []).map((focus) => <option key={focus}>{focus}</option>)}</select><button className="button button-primary" disabled={busy} onClick={generatePlan}>{busy ? "Writing…" : "Write a personalized plan"}<Icon name="arrow" size={17}/></button></div>{aiPlan && <div className="ai-plan">{aiPlan.split("\n").map((line, index) => line.startsWith("###") ? <h3 key={index}>{line.replace(/^#+\s*/, "")}</h3> : line.trim() ? <p key={index}>{line}</p> : null)}</div>}<p className="small-note">AI wording uses Groq and follows approved suggestions. Urgent support guidance stays fixed.</p></section>}
+      <section className="personal-plan" aria-live="polite"><div className="section-title-row"><div><span className="section-label">Make another version</span><h2>What would you like support with?</h2></div></div><div className="focus-row"><select value={planFocus} onChange={(e) => { setPlanFocus(e.target.value); setAiPlan(""); setPlanError(""); }}>{(config?.plan_focus || []).map((focus) => <option key={focus}>{focus}</option>)}</select><button className="button button-primary" disabled={busy} onClick={generatePlan}>{busy ? "Writing with Groq…" : "Generate a fresh plan with Groq"}<Icon name="arrow" size={17}/></button></div><p className="small-note">Each version uses your latest assessment, selected focus, and recent check-in categories. AI guidance stays within approved ideas.</p>{busy && <p className="plan-generation-status" role="status">Groq is writing your plan. It will appear here when ready.</p>}{planError && <div className="notice notice-error plan-generation-error" role="alert">{planError}</div>}{aiPlan && <div className="ai-plan" aria-label="Your new personalized plan"><span className="section-label">Your new plan · personalized to your saved record</span>{aiPlan.split("\n").map((line, index) => line.startsWith("###") ? <h3 key={index}>{line.replace(/^#+\s*/, "")}</h3> : line.trim() ? <p key={index}>{line}</p> : null)}</div>}{plan.urgent && <p className="small-note">This generated plan is supplementary. Please begin with the support options above and reach out to someone you trust or a support professional today.</p>}</section>
       <a className="download-link" href={`${API}/api/plan`} onClick={(e) => { e.preventDefault(); downloadPlan(); }}>Download my plan as text<Icon name="arrow" size={16}/></a>
     </>}
   </>;
 
   async function generatePlan() {
-    setBusy(true); setError(""); setAiPlan("");
-    try { const data = await request("/api/plan/ai", { method: "POST", body: JSON.stringify({ focus: planFocus }) }); if (data.text) setAiPlan(data.text); else setError("The personalized wording was unavailable just now. Use the approved ideas above instead."); }
-    catch (err) { setError(err.message); }
+    setBusy(true); setError(""); setPlanError(""); setAiPlan("");
+    try { const data = await request("/api/plan/ai", { method: "POST", body: JSON.stringify({ focus: planFocus }) }); if (data.text) setAiPlan(data.text); else setPlanError("A plan could not be prepared. Please try again."); }
+    catch (err) { setPlanError(err.message); }
     finally { setBusy(false); }
   }
 
   async function downloadPlan() {
     if (!plan) return;
     const sections = (plan.plan.sections || []).map((section) => `${section.title}\n${section.items.map((item) => `- ${item.title}: ${item.text}`).join("\n")}`).join("\n\n");
-    const content = `CareCompass — My wellbeing plan\nBased on ${formatDate(plan.created_at)}\n\n${plan.plan.focus}\n\n${sections}\n\n${plan.plan.note}\n\nCareCompass is not a diagnostic service.`;
+    const content = aiPlan
+      ? `CareCompass — My personalized wellbeing plan\nFocus: ${planFocus}\nBased on ${formatDate(plan.created_at)}\n\n${aiPlan}\n\nCareCompass is not a diagnostic service.`
+      : `CareCompass — My wellbeing plan\nBased on ${formatDate(plan.created_at)}\n\n${plan.plan.focus}\n\n${sections}\n\n${plan.plan.note}\n\nCareCompass is not a diagnostic service.`;
     const url = URL.createObjectURL(new Blob([content], { type: "text/plain;charset=utf-8" }));
     const link = document.createElement("a"); link.href = url; link.download = "my-wellbeing-plan.txt"; link.click(); URL.revokeObjectURL(url);
   }

@@ -572,25 +572,33 @@ def screen_plan():
                 why = ", ".join(v["drivers"]) if v["drivers"] else "nothing stands out in your answers"
                 st.markdown(f"- **{area}:** {v['level']} ({why})")
             st.caption("This only reflects your habit answers, not your DASS-21 result. It is a rough guide, not a measurement.")
-    ui.section_header("plan", "A plan written for you")
+    ui.section_header("plan", "Your personalized plan")
+    st.caption("Your plan reflects your selected focus, saved wellbeing categories, and reviewed starting points.")
     if urgent:
-        st.info("Because of your answers, please start with the support options above. The approved plan here is a gentle place to begin, "
-                "and the AI-written version is paused.")
-    else:
-        focus = st.selectbox("What would you like the most help with?", cc.PLAN_FOCUS, key="plan_focus")
-        key = f"{inp['assessment_id']}|{focus}"
-        cache = st.session_state.setdefault("plan_ai", {})
-        if st.button("Write my personalised plan", type="primary", icon=":material/auto_awesome:"):
-            with st.spinner("Writing your plan..."):
-                text = cc.generate_ai_plan(bands, ctx, focus, plan, urgent)
-            if text:
-                cache[key] = text; guarded(cc.log, S, "plan_generated")
-            else:
-                st.warning("I could not write the personalised version just now, so the approved plan above is what to follow."
-                           + (f"\n\nTechnical detail: {cc.LAST_GROQ_ERROR}" if cc.LAST_GROQ_ERROR and DEBUG else ""))
-        if cache.get(key):
-            st.markdown(cache[key])
-            st.caption("Written by AI from the approved ideas above. For health conditions, allergies or any worry about eating, please check with a doctor or dietitian.")
+        st.info("Please start with the support options above and reach out to someone you trust or a support professional today. The AI-written plan is supplementary.")
+    focus = st.selectbox("What would you like the most help with?", cc.PLAN_FOCUS, key="plan_focus")
+    key = f"{inp['assessment_id']}|{focus}"
+    cache = st.session_state.setdefault("plan_ai", {})
+    if st.button("Write my personalised plan", type="primary", icon=":material/auto_awesome:"):
+        with st.spinner("Writing your plan..."):
+            summary_data = cc.fetch_wellbeing_summary(S) or {}
+            recent_assessments = (summary_data.get("assessments") or [])[:3]
+            recent_checkins = (summary_data.get("checkins") or [])[:3]
+            patterns = cpat.mine_patterns(recent_assessments, recent_checkins)
+            personal_context = cpat._assessment_payload(
+                recent_assessments, patterns, recent_checkins
+            )
+            text, provider = cc.generate_personalized_plan(
+                bands, ctx, focus, plan, urgent, personal_context
+            )
+        cache[key] = {"text": text, "provider": provider}; guarded(cc.log, S, "plan_generated")
+    cached = cache.get(key)
+    if cached:
+        # Older Streamlit sessions may still hold a plain string from before provider labels were added.
+        cached_text = cached.get("text", "") if isinstance(cached, dict) else cached
+        st.markdown(cached_text)
+        st.caption("Personalized to your selected focus and saved wellbeing record.")
+        st.caption("For health conditions, allergies or any worry about eating, please check with a doctor or dietitian.")
     st.download_button("Download my plan (text file)", cc.plan_to_text(plan, bands, created), file_name="my_wellbeing_plan.txt", icon=":material/download:")
     st.caption(plan["note"])
 

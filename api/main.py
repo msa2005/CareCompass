@@ -274,7 +274,7 @@ def submit_assessment(body: AssessmentSubmission, state: CurrentState) -> dict[s
         raise _http_error("Your result could not be saved. Please try again.", 503)
     if result["safety"]["level"] != "none":
         cc.log(state, "safety_pathway_shown")
-    if not result["groq"]:
+    if not result["groq"] or (result["safety"]["level"] != "urgent" and not result["recommendations_groq"]):
         cc.log(state, "groq_fallback")
     cc.log(state, "assessment_saved")
     return {
@@ -283,6 +283,7 @@ def submit_assessment(body: AssessmentSubmission, state: CurrentState) -> dict[s
         "safety": result["safety"],
         "explanation": result["explanation"],
         "recommendations": result["recs"],
+        "recommendations_groq_used": result["recommendations_groq"],
         "lifestyle": cc.lifestyle_indicator(body.context),
         "groq_used": result["groq"],
         "limits": cc.LIMITS,
@@ -385,12 +386,23 @@ def personalized_plan(body: PlanRequest, state: CurrentState) -> dict[str, str]:
         raise _http_error("Complete an assessment before creating a plan.", 409)
     urgent = bool(inputs.get("urgent"))
     plan_data = cc.build_plan(inputs["bands"], inputs.get("context") or {}, urgent)
-    text = cc.generate_ai_plan(inputs["bands"], inputs.get("context") or {},
-                               body.focus, plan_data, urgent)
-    if not text:
-        return {"text": "", "fallback": "true"}
+    history_data = cc.fetch_wellbeing_summary(state) or {}
+    assessments = (history_data.get("assessments") or [])[:3]
+    checkins = (history_data.get("checkins") or [])[:3]
+    patterns = cpat.mine_patterns(assessments, checkins)
+    personal_context = cpat._assessment_payload(assessments, patterns, checkins)
+    try:
+        text, provider = cc.generate_personalized_plan(
+            inputs["bands"], inputs.get("context") or {}, body.focus, plan_data, urgent, personal_context
+        )
+    except Exception:
+        # Keep the section usable even if an unexpected Groq or formatting failure occurs.
+        text = cc._approved_plan_fallback(
+            inputs["bands"], inputs.get("context") or {}, body.focus, plan_data, personal_context
+        )
+        provider = "approved"
     cc.log(state, "plan_generated")
-    return {"text": text, "fallback": "false"}
+    return {"text": text, "provider": provider}
 
 
 @app.post("/api/chat")
