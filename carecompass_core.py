@@ -4,7 +4,7 @@ Module order follows the master plan: auth -> consent -> questionnaire -> scorin
 -> context -> recommendations -> Groq adapter -> persistence -> follow-up -> pattern mining (v4) -> audit.
 Scoring and safety are deterministic; neither the ML model nor Groq can override them.
 """
-import os, re, glob, json, hashlib, functools, time
+import os, re, glob, json, hashlib, functools, time, logging
 
 # ============================ CONFIG ============================
 NOTICE_VERSION = "2026-10-v1"
@@ -13,7 +13,7 @@ ENABLE_ADAPTIVE = False          # adaptive pathway stays disabled until verifie
 SHOW_RESEARCH_MODEL_VIEW = False # show ML estimate on results screen (research only)
 # llama-3.3-70b-versatile and llama-3.1-8b-instant were shut down by Groq on 16 Aug 2026. Models are tried in order;
 # set GROQ_MODEL to put your own choice first. Check console.groq.com/docs/models for the current list.
-GROQ_MODELS = list(dict.fromkeys(m for m in [os.environ.get("GROQ_MODEL"), "openai/gpt-oss-120b", "openai/gpt-oss-20b", "qwen/qwen3.8-27b"] if m))
+GROQ_MODELS = list(dict.fromkeys(m for m in [os.environ.get("GROQ_MODEL"), "qwen/qwen3.8-27b", "openai/gpt-oss-20b", "openai/gpt-oss-120b"] if m))
 MODEL_DIR = os.environ.get("MODEL_DIR", "models")
 ITEM_OFFSET = 0                  # set to 1 if your training data coded items 1-4 instead of 0-3
 GENDER_CHOICES = ["Female", "Male", "Other / prefer not to say"]
@@ -235,6 +235,7 @@ def lifestyle_indicator(ctx):
 
 # ============================ GROQ CLIENT HELPER ============================
 LAST_GROQ_ERROR = ""
+_GROQ_LOG = logging.getLogger("carecompass.groq")
 _THINK = re.compile(r"<think>.*?</think>", re.S)
 
 def groq_complete(messages, temperature, max_tokens=700):
@@ -253,7 +254,12 @@ def groq_complete(messages, temperature, max_tokens=700):
     errs = []
     for model in GROQ_MODELS:
         try:
-            extra = {"extra_body": {"reasoning_effort": "low"}} if model.startswith("openai/gpt-oss") else {}
+            if model.startswith("openai/gpt-oss"):
+                extra = {"extra_body": {"reasoning_effort": "low", "reasoning_format": "hidden"}}
+            elif model.startswith("qwen/qwen3"):
+                extra = {"extra_body": {"reasoning_effort": "none"}}
+            else:
+                extra = {}
             r = client.chat.completions.create(model=model, messages=messages, temperature=temperature,
                                                max_tokens=max_tokens, **extra)
             text = _THINK.sub("", r.choices[0].message.content or "").strip()
@@ -261,6 +267,9 @@ def groq_complete(messages, temperature, max_tokens=700):
                 LAST_GROQ_ERROR = ""; return text
             errs.append(f"{model}: empty reply")
         except Exception as e:
+            status = getattr(e, "status_code", None)
+            _GROQ_LOG.warning("Groq request failed (model=%s, status=%s, error_type=%s)",
+                              model, status, type(e).__name__)
             errs.append(f"{model}: {str(e)[:110]}")
     LAST_GROQ_ERROR = " | ".join(errs)[:450]
     return None
@@ -1002,13 +1011,13 @@ def selftest():
     import types, sys as _s
     calls = []
     class _FakeGroq:
-        def __init__(self, api_key): self.chat = types.SimpleNamespace(completions=self)
+        def __init__(self, api_key, **kwargs): self.chat = types.SimpleNamespace(completions=self)
         def create(self, model, **kw):
             calls.append(model)
-            if model == "openai/gpt-oss-120b": raise RuntimeError("model_decommissioned")
+            if model == "qwen/qwen3.8-27b": raise RuntimeError("model_unavailable")
             return types.SimpleNamespace(choices=[types.SimpleNamespace(message=types.SimpleNamespace(content="<think>x</think>Hello, how are you feeling today?"))])
     _s.modules["groq"] = types.SimpleNamespace(Groq=_FakeGroq); os.environ["GROQ_API_KEY"] = "k"
-    assert chat_reply([{"role": "user", "content": "hi"}]) == ("Hello, how are you feeling today?", "ai") and calls[:2] == ["openai/gpt-oss-120b", "openai/gpt-oss-20b"]
+    assert chat_reply([{"role": "user", "content": "hi"}]) == ("Hello, how are you feeling today?", "ai") and calls[:2] == ["qwen/qwen3.8-27b", "openai/gpt-oss-20b"]
     del _s.modules["groq"]; os.environ.pop("GROQ_API_KEY", None)
     assert chat_reply([{"role": "user", "content": "hello!"}])[0] == GREETING_REPLY and "GROQ_API_KEY" in LAST_GROQ_ERROR
     # AI plan writer: accepted when complete + clean, rejected when it drifts; urgent still gets a supplementary safe plan
