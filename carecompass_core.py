@@ -4,7 +4,7 @@ Module order follows the master plan: auth -> consent -> questionnaire -> scorin
 -> context -> recommendations -> Groq adapter -> persistence -> follow-up -> pattern mining (v4) -> audit.
 Scoring and safety are deterministic; neither the ML model nor Groq can override them.
 """
-import os, re, glob, json, hashlib, functools
+import os, re, glob, json, hashlib, functools, time
 
 # ============================ CONFIG ============================
 NOTICE_VERSION = "2026-10-v1"
@@ -739,6 +739,46 @@ PLAN_FOCUS_CHECKIN_KEYS = {
     "Worry and anxiety": ["anxiety", "stress", "sleep"],
     "Energy and food": ["energy", "sleep", "mood"],
 }
+PLAN_FOCUS_SECTION_LAYOUTS = {
+    "Overall wellbeing": [
+        ("Build on what is already steady", "routine"),
+        ("Make space to reset", "sleep"),
+        ("Keep connection in the week", "connect"),
+    ],
+    "Academic stress": [
+        ("Make the next study step smaller", "study"),
+        ("Protect your focus and pace", "study"),
+        ("Leave room to recharge", "routine"),
+    ],
+    "Sleep": [
+        ("Set a rhythm that fits your day", "sleep"),
+        ("Shape the last part of the evening", "sleep"),
+        ("Let daytime habits support rest", "routine"),
+    ],
+    "Low mood and motivation": [
+        ("Give the day a gentle starting point", "routine"),
+        ("Make room for one small good thing", "routine"),
+        ("Keep a thread of connection", "connect"),
+    ],
+    "Worry and anxiety": [
+        ("Find a steadier moment", "routine"),
+        ("Bring the next step into view", "study"),
+        ("Give yourself room to settle", "sleep"),
+    ],
+    "Energy and food": [
+        ("Support a steadier energy rhythm", "food"),
+        ("Keep food and drink practical", "food"),
+        ("Balance movement with rest", "routine"),
+    ],
+}
+PLAN_FOCUS_CLOSINGS = {
+    "Overall wellbeing": "Choose one routine to keep and one restorative idea to make room for.",
+    "Academic stress": "Pick one study action to begin and one boundary that gives your attention a break.",
+    "Sleep": "Try one evening change for a few nights, then notice what feels different.",
+    "Low mood and motivation": "Make the first step small enough to do on a low-energy day, and let that count.",
+    "Worry and anxiety": "When worry returns, come back to the next manageable action rather than solving everything at once.",
+    "Energy and food": "Choose one food or rest idea that is comfortable for you and easy to repeat.",
+}
 
 def _plan_record_snapshot(bands, ctx, personal_context, focus):
     """Build a brief, factual personalization note from saved categories only."""
@@ -774,53 +814,49 @@ def _plan_record_snapshot(bands, ctx, personal_context, focus):
 PLAN_HEADINGS = ["### Your daily routine", "### Movement and lifestyle", "### Food and drink", "### Easing academic stress", "### Your three small steps this week"]
 
 def _approved_plan_fallback(bands, ctx, focus, plan, personal_context=None):
-    """Build a focus-specific plan from reviewed ideas when Groq cannot return text."""
+    """Build a varied, focus-specific plan from reviewed ideas when Groq cannot return text."""
     selected_focus = focus if focus in PLAN_FOCUS else PLAN_FOCUS[0]
     sections = {section.get("key"): section.get("items", []) for section in (plan or {}).get("sections", [])}
+    layout = PLAN_FOCUS_SECTION_LAYOUTS[selected_focus]
+    # Rotate among eligible reviewed ideas so repeated requests do not always surface
+    # the first item in each category. The saved record and selected focus shape the rotation.
+    seed_text = json.dumps({"focus": selected_focus, "bands": bands, "context": ctx,
+                            "recent": (personal_context or {}).get("recent_checkin_categories", [])},
+                           sort_keys=True, default=str)
+    seed = int(hashlib.sha256(f"{seed_text}:{time.time_ns()}".encode()).hexdigest()[:12], 16)
+    used_titles = set()
 
-    def first_item(keys, title_hint=None):
-        candidates = [item for key in keys for item in sections.get(key, [])]
-        if title_hint:
-            match = next((item for item in candidates if title_hint in item.get("title", "").casefold()), None)
-            if match:
-                return match
-        return candidates[0] if candidates else None
-
-    def render_item(item, fallback):
-        if item:
-            return f"- **{item.get('title', 'A small idea')}.** {item.get('text', '')}"
-        return f"- {fallback}"
-
-    routine = first_item(["routine", "sleep"])
-    movement = first_item(["routine"], "move") or first_item(["routine", "connect"])
-    food = first_item(["food", "routine"])
-    study = first_item(["study", "routine"])
-    priorities = PLAN_FOCUS_SECTIONS[selected_focus]
-    step_items = [item for key in priorities for item in sections.get(key, [])]
-    if not step_items:
-        step_items = [item for key in PLAN_ORDER for item in sections.get(key, [])]
-    steps, seen_titles = [], set()
-    for item in step_items:
-        title = item.get("title", "")
-        if title in seen_titles:
-            continue
-        seen_titles.add(title)
-        steps.append(render_item(item, "Choose one small idea from the reviewed starting points above."))
-        if len(steps) == 3:
-            break
-    while len(steps) < 3:
-        steps.append("Choose one small idea from the reviewed starting points above and make it manageable for your week.")
+    def select_item(key, slot):
+        candidates = list(sections.get(key, []))
+        if not candidates:
+            candidates = [item for alternative in PLAN_FOCUS_SECTIONS[selected_focus]
+                          for item in sections.get(alternative, [])]
+        if not candidates:
+            candidates = [item for alternative in PLAN_ORDER for item in sections.get(alternative, [])]
+        if not candidates:
+            return None
+        start = (seed + slot * 7) % len(candidates)
+        ordered = candidates[start:] + candidates[:start]
+        item = next((item for item in ordered if item.get("title") not in used_titles), ordered[0])
+        used_titles.add(item.get("title"))
+        return item
 
     snapshot = _plan_record_snapshot(bands, ctx, personal_context, selected_focus)
-    parts = [
-        f"This week, your focus is {selected_focus}.", snapshot,
-        PLAN_HEADINGS[0], render_item(routine, "Pick one steady routine you can keep this week."),
-        PLAN_HEADINGS[1], render_item(movement, "Choose a gentle movement or restorative activity that feels manageable."),
-        PLAN_HEADINGS[2], render_item(food, "Keep food and drink routines simple and comfortable for you."),
-        PLAN_HEADINGS[3], render_item(study, "Break one study task into a small first step, if that fits your week."),
-        PLAN_HEADINGS[4], *[f"{index}. {step}" for index, step in enumerate(steps, 1)],
-        "These are general wellbeing ideas, not a diagnosis or a substitute for support from someone you trust.",
+    intros = [
+        "Use this as a short menu and start with the idea that feels easiest to try.",
+        "You can keep this light: one small change is enough to begin.",
+        "Let your recent record guide the choice, then adjust it to fit your actual week.",
     ]
+    intro = intros[seed % len(intros)]
+    parts = [f"This week, your focus is {selected_focus}.", intro, snapshot]
+    for slot, (heading, key) in enumerate(layout):
+        item = select_item(key, slot)
+        if item:
+            body = f"**{item.get('title', 'A small idea')}.** {item.get('text', '')}"
+        else:
+            body = "Choose one small, comfortable action that fits the routines you already have."
+        parts.extend([heading, body])
+    parts.extend(["A way to carry it into the week", PLAN_FOCUS_CLOSINGS[selected_focus]])
     return "\n\n".join(parts)
 
 def generate_personalized_plan(bands, ctx, focus, plan, urgent=False, personal_context=None):
@@ -840,6 +876,10 @@ def generate_personalized_plan(bands, ctx, focus, plan, urgent=False, personal_c
         "recent_personal_context": personal_context or {},
         "focus": selected_focus,
         "focus_direction": PLAN_FOCUS_DIRECTIONS[selected_focus],
+        "focus_specific_structure": [
+            {"heading": heading, "approved_idea_category": key}
+            for heading, key in PLAN_FOCUS_SECTION_LAYOUTS[selected_focus]
+        ],
         "normal_screening_snapshot": normal_snapshot,
         "grounded_record_snapshot": record_snapshot,
         "priority_approved_ideas": priority_ideas,
@@ -847,8 +887,9 @@ def generate_personalized_plan(bands, ctx, focus, plan, urgent=False, personal_c
         "approved_ideas": ideas,
     }
     system = ("You are a kind wellbeing coach for college students in India. Using ONLY the approved ideas provided, write a highly personalised "
-              "plan in markdown with exactly these headings, in this order: " + "; ".join(PLAN_HEADINGS) + ". "
-              "Begin with this exact sentence, filling in the supplied focus: 'This week, your focus is [focus].' "
+              "plan in markdown. Begin with this exact sentence, filling in the supplied focus: 'This week, your focus is [focus].' "
+              "Use the supplied focus_specific_structure to give this topic its own section names and flow. Keep the structure distinct for each focus; "
+              "do not reuse one universal checklist or the same advice under different headings. "
               "Be warm, practical and encouraging, in simple language, 350-500 words in total. Make the selected focus visibly shape the plan: "
               "give its priority approved ideas most of the space, use the supplied focus_direction, and connect the steps to the person's actual "
               "daily_habits, result_categories, and recent_personal_context where those values are present. Include at least one concrete detail "
@@ -984,7 +1025,8 @@ def selftest():
         assert generate_ai_plan(bz, {}, "Sleep", plan_).endswith("### Your daily routine\nJust one section.")
         g["groq_complete"] = lambda *a, **k: None
         fallback, source = generate_personalized_plan(bz, {}, "Sleep", plan_)
-        assert source == "approved" and "This week, your focus is Sleep." in fallback and all(h in fallback for h in PLAN_HEADINGS)
+        assert source == "approved" and "This week, your focus is Sleep." in fallback
+        assert all(heading in fallback for heading, _ in PLAN_FOCUS_SECTION_LAYOUTS["Sleep"])
     finally:
         g["groq_complete"] = old
     # v4: the new helper must be importable and callable safely without a DB
